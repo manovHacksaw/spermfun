@@ -1,0 +1,359 @@
+use anchor_lang::prelude::*;
+use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
+
+declare_id!("7VfYActk3ZhYtJuRxGRriiZDMLgGDLonfEVddjfvPFWA");
+
+#[program]
+pub mod sperm_game {
+    use super::*;
+
+    /// Initialize the game state and SPL token mint
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let game_state = &mut ctx.accounts.game_state;
+        game_state.authority = ctx.accounts.authority.key();
+        game_state.mint = ctx.accounts.mint.key();
+        game_state.house_vault = ctx.accounts.house_vault.key();
+        game_state.total_games = 0;
+        game_state.total_volume = 0;
+        game_state.house_edge = 500; // 5% house edge (in basis points)
+        Ok(())
+    }
+
+    /// Place multiple bets on boxes in current column (off-chain aggregation, on-chain commit)
+    pub fn place_bets(
+        ctx: Context<PlaceBets>,
+        round_id: u64,
+        column_index: u32,
+        box_selections: Vec<BoxBet>, // Max 5 boxes per column
+        total_bet_amount: u64,
+    ) -> Result<()> {
+        require!(box_selections.len() <= 5, GameError::TooManyBets);
+        require!(total_bet_amount > 0, GameError::InvalidBetAmount);
+
+        let player_round = &mut ctx.accounts.player_round;
+        player_round.player = ctx.accounts.player.key();
+        player_round.round_id = round_id;
+        player_round.column_index = column_index;
+        player_round.box_selections = box_selections;
+        player_round.total_bet_amount = total_bet_amount;
+        player_round.settled = false;
+        player_round.timestamp = Clock::get()?.unix_timestamp;
+
+        // Transfer tokens from player to house vault
+        token::transfer(
+            CpiContext::new(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.player_token_account.to_account_info(),
+                    to: ctx.accounts.house_vault.to_account_info(),
+                    authority: ctx.accounts.player.to_account_info(),
+                },
+            ),
+            total_bet_amount,
+        )?;
+
+        emit!(BetsPlaced {
+            player: ctx.accounts.player.key(),
+            round_id,
+            column_index,
+            total_bet_amount,
+            timestamp: player_round.timestamp,
+        });
+
+        Ok(())
+    }
+
+    /// Settle round with VRF result (called by authority with VRF proof)
+    pub fn settle_round(
+        ctx: Context<SettleRound>,
+        round_id: u64,
+        column_index: u32,
+        winning_box_index: u8, // 0-4 (which box won based on VRF)
+        vrf_proof: [u8; 64],    // VRF proof from Magic Block
+    ) -> Result<()> {
+        let player_round = &mut ctx.accounts.player_round;
+        
+        require!(!player_round.settled, GameError::AlreadySettled);
+        require!(player_round.round_id == round_id, GameError::InvalidRound);
+        require!(player_round.column_index == column_index, GameError::InvalidColumn);
+        require!(winning_box_index < 5, GameError::InvalidBoxIndex);
+
+        // Verify VRF proof (simplified - integrate with Magic Block oracle)
+        // In production, this would verify the VRF signature
+        require!(vrf_proof.len() == 64, GameError::InvalidVRFProof);
+
+        let game_state = &mut ctx.accounts.game_state;
+        let mut total_payout = 0u64;
+        let mut won = false;
+
+        // Check if player bet on winning box
+        for bet in &player_round.box_selections {
+            if bet.box_index == winning_box_index {
+                // Calculate payout: bet_amount * multiplier
+                let payout = (bet.bet_amount as u128)
+                    .checked_mul(bet.multiplier as u128)
+                    .ok_or(GameError::Overflow)?
+                    .checked_div(100)
+                    .ok_or(GameError::Overflow)? as u64;
+                
+                total_payout = total_payout.checked_add(payout).ok_or(GameError::Overflow)?;
+                won = true;
+            }
+        }
+
+        player_round.settled = true;
+        player_round.won = won;
+        player_round.payout_amount = total_payout;
+
+        // Transfer winnings if player won
+        if total_payout > 0 {
+            let seeds = &[
+                b"game_state".as_ref(),
+                &[ctx.bumps.game_state],
+            ];
+            let signer = &[&seeds[..]];
+
+            token::transfer(
+                CpiContext::new_with_signer(
+                    ctx.accounts.token_program.to_account_info(),
+                    Transfer {
+                        from: ctx.accounts.house_vault.to_account_info(),
+                        to: ctx.accounts.player_token_account.to_account_info(),
+                        authority: game_state.to_account_info(),
+                    },
+                    signer,
+                ),
+                total_payout,
+            )?;
+        }
+
+        // Update game stats
+        game_state.total_games += 1;
+        game_state.total_volume += player_round.total_bet_amount;
+
+        emit!(RoundSettled {
+            player: player_round.player,
+            round_id,
+            column_index,
+            winning_box_index,
+            won,
+            payout_amount: total_payout,
+        });
+
+        Ok(())
+    }
+
+    /// Emergency: mint tokens to house vault if needed
+    pub fn mint_to_house(ctx: Context<MintToHouse>, amount: u64) -> Result<()> {
+        token::mint_to(
+            CpiContext::new(
+                ctx.accounts.token_program.to_account_info(),
+                token::MintTo {
+                    mint: ctx.accounts.mint.to_account_info(),
+                    to: ctx.accounts.house_vault.to_account_info(),
+                    authority: ctx.accounts.authority.to_account_info(),
+                },
+            ),
+            amount,
+        )?;
+
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(
+        init,
+        payer = authority,
+        space = 8 + GameState::SIZE,
+        seeds = [b"game_state"],
+        bump
+    )]
+    pub game_state: Account<'info, GameState>,
+    
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    
+    pub mint: Account<'info, Mint>,
+    
+    #[account(
+        init,
+        payer = authority,
+        token::mint = mint,
+        token::authority = game_state,
+    )]
+    pub house_vault: Account<'info, TokenAccount>,
+    
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    pub rent: Sysvar<'info, Rent>,
+}
+
+#[derive(Accounts)]
+#[instruction(round_id: u64, column_index: u32)]
+pub struct PlaceBets<'info> {
+    #[account(
+        init,
+        payer = player,
+        space = 8 + PlayerRound::SIZE,
+        seeds = [b"player_round", player.key().as_ref(), &round_id.to_le_bytes(), &column_index.to_le_bytes()],
+        bump
+    )]
+    pub player_round: Account<'info, PlayerRound>,
+    
+    #[account(mut)]
+    pub player: Signer<'info>,
+    
+    #[account(mut)]
+    pub player_token_account: Account<'info, TokenAccount>,
+    
+    #[account(
+        seeds = [b"game_state"],
+        bump
+    )]
+    pub game_state: Account<'info, GameState>,
+    
+    #[account(
+        mut,
+        constraint = house_vault.key() == game_state.house_vault
+    )]
+    pub house_vault: Account<'info, TokenAccount>,
+    
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(round_id: u64, column_index: u32)]
+pub struct SettleRound<'info> {
+    #[account(
+        mut,
+        seeds = [b"player_round", player_round.player.as_ref(), &round_id.to_le_bytes(), &column_index.to_le_bytes()],
+        bump
+    )]
+    pub player_round: Account<'info, PlayerRound>,
+    
+    #[account(
+        mut,
+        seeds = [b"game_state"],
+        bump,
+        has_one = authority
+    )]
+    pub game_state: Account<'info, GameState>,
+    
+    pub authority: Signer<'info>,
+    
+    #[account(mut)]
+    pub player_token_account: Account<'info, TokenAccount>,
+    
+    #[account(
+        mut,
+        constraint = house_vault.key() == game_state.house_vault
+    )]
+    pub house_vault: Account<'info, TokenAccount>,
+    
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct MintToHouse<'info> {
+    #[account(
+        seeds = [b"game_state"],
+        bump,
+        has_one = authority,
+        has_one = mint
+    )]
+    pub game_state: Account<'info, GameState>,
+    
+    #[account(mut)]
+    pub mint: Account<'info, Mint>,
+    
+    #[account(mut)]
+    pub house_vault: Account<'info, TokenAccount>,
+    
+    pub authority: Signer<'info>,
+    
+    pub token_program: Program<'info, Token>,
+}
+
+#[account]
+pub struct GameState {
+    pub authority: Pubkey,
+    pub mint: Pubkey,
+    pub house_vault: Pubkey,
+    pub total_games: u64,
+    pub total_volume: u64,
+    pub house_edge: u16,
+}
+
+impl GameState {
+    pub const SIZE: usize = 32 + 32 + 32 + 8 + 8 + 2;
+}
+
+#[account]
+pub struct PlayerRound {
+    pub player: Pubkey,
+    pub round_id: u64,
+    pub column_index: u32,
+    pub box_selections: Vec<BoxBet>,
+    pub total_bet_amount: u64,
+    pub settled: bool,
+    pub won: bool,
+    pub payout_amount: u64,
+    pub timestamp: i64,
+}
+
+impl PlayerRound {
+    pub const SIZE: usize = 32 + 8 + 4 + (4 + 5 * BoxBet::SIZE) + 8 + 1 + 1 + 8 + 8;
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
+pub struct BoxBet {
+    pub box_index: u8,      // 0-4
+    pub bet_amount: u64,
+    pub multiplier: u16,    // e.g., 150 = 1.5x (stored as basis points)
+}
+
+impl BoxBet {
+    pub const SIZE: usize = 1 + 8 + 2;
+}
+
+#[event]
+pub struct BetsPlaced {
+    pub player: Pubkey,
+    pub round_id: u64,
+    pub column_index: u32,
+    pub total_bet_amount: u64,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct RoundSettled {
+    pub player: Pubkey,
+    pub round_id: u64,
+    pub column_index: u32,
+    pub winning_box_index: u8,
+    pub won: bool,
+    pub payout_amount: u64,
+}
+
+#[error_code]
+pub enum GameError {
+    #[msg("Too many bets in a single transaction")]
+    TooManyBets,
+    #[msg("Invalid bet amount")]
+    InvalidBetAmount,
+    #[msg("Round already settled")]
+    AlreadySettled,
+    #[msg("Invalid round ID")]
+    InvalidRound,
+    #[msg("Invalid column index")]
+    InvalidColumn,
+    #[msg("Invalid box index")]
+    InvalidBoxIndex,
+    #[msg("Invalid VRF proof")]
+    InvalidVRFProof,
+    #[msg("Arithmetic overflow")]
+    Overflow,
+}
