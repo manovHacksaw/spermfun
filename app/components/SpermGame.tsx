@@ -4,8 +4,17 @@ import { FC, useState, useEffect, useRef, useCallback } from 'react';
 import { useWallet } from '@solana/wallet-adapter-react';
 import { useConnection } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
-import { PublicKey, Transaction } from '@solana/web3.js';
+import { PublicKey } from '@solana/web3.js';
 import { io, Socket } from 'socket.io-client';
+import {
+  placeBets,
+  getPlayerBalance,
+  getGameState,
+  subscribeToColumnResults,
+  unsubscribeFromEvents,
+  PROGRAM_ID,
+} from '../lib/solana';
+import { mulberry32, hexToBytes, vrfToSeed, computeYAtStep, computeColumnEndY } from '../lib/prng';
 
 interface BoxData {
   id: string;
@@ -36,21 +45,41 @@ interface PlayerState {
   currentBet: number;
 }
 
+interface ColumnResult {
+  columnIndex: number;
+  winningBox: number;
+  vrfSeed: string;
+  boxes?: BoxData[]; // Server-provided box data with multipliers
+  roundId: number;
+  onChain?: boolean;
+}
+
 const SNAKE_X_PERCENT = 33.33;
 
+// Token mint address - update with your SPL token mint
+const TOKEN_MINT = process.env.NEXT_PUBLIC_TOKEN_MINT
+  ? new PublicKey(process.env.NEXT_PUBLIC_TOKEN_MINT)
+  : null;
+
 export const SpermGame: FC = () => {
-  const { publicKey, signTransaction, connected } = useWallet();
+  const wallet = useWallet();
+  const { publicKey, signTransaction, connected } = wallet;
   const { connection } = useConnection();
-  
+
   const [balance, setBalance] = useState(10000000);
   const [currentBid, setCurrentBid] = useState(100000);
   const [selectedBoxes, setSelectedBoxes] = useState<Set<string>>(new Set());
   const [stats, setStats] = useState<GameStats>({ hits: 0, misses: 0, profit: 0 });
   const [flashMessage, setFlashMessage] = useState<FlashMessage | null>(null);
   const [gridColumns, setGridColumns] = useState<ColumnData[]>([]);
-  const [roundId, setRoundId] = useState<number>(0);
+  const [roundId, setRoundId] = useState<number>(Date.now());
   const [activePlayers, setActivePlayers] = useState<PlayerState[]>([]);
-  
+  const [mintAddress, setMintAddress] = useState<PublicKey | null>(TOKEN_MINT);
+  const [isPlacingBet, setIsPlacingBet] = useState(false);
+
+  // VRF seeds for deterministic snake movement per column
+  const [columnVrfSeeds, setColumnVrfSeeds] = useState<Map<number, Uint8Array>>(new Map());
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const linePathRef = useRef<Array<{ x: number; y: number; timestamp: number }>>([]);
@@ -58,8 +87,66 @@ export const SpermGame: FC = () => {
   const scrollPositionRef = useRef(0);
   const animationRef = useRef<number | null>(null);
   const processedBoxesRef = useRef<Set<string>>(new Set());
-  const columnCounterRef = useRef(0);
   const socketRef = useRef<Socket | null>(null);
+  const eventListenerIdRef = useRef<number | null>(null);
+  const currentColumnRef = useRef(0);
+
+  // Clock synchronization refs
+  const clockOffsetRef = useRef<number>(0); // Client time - Server time offset
+  const gameStartTimeRef = useRef<number>(0); // Server's game epoch
+  const lastSyncTimeRef = useRef<number>(0); // Last successful sync
+  const globalStepCounterRef = useRef<number>(0); // Global step counter
+  const lastLoggedStepRef = useRef<number>(-1); // Last logged step for debug output
+  const columnStartYCache = useRef<Map<number, number>>(new Map()); // Cache startY per column
+
+  // Fetch real token balance on wallet connect
+  useEffect(() => {
+    async function fetchBalance() {
+      if (publicKey && mintAddress) {
+        try {
+          const onChainBalance = await getPlayerBalance(connection, publicKey, mintAddress);
+          // Convert to smallest unit based on token decimals (assuming 9)
+          setBalance(Math.floor(onChainBalance * 1e9));
+        } catch (error) {
+          console.error('Failed to fetch balance:', error);
+        }
+      }
+    }
+    fetchBalance();
+  }, [publicKey, mintAddress, connection]);
+
+  // Fetch game state on mount
+  useEffect(() => {
+    async function fetchGameState() {
+      try {
+        const state = await getGameState(connection);
+        if (state) {
+          setMintAddress(state.mint);
+          setRoundId(state.currentRoundId || Date.now());
+        }
+      } catch (error) {
+        console.error('Failed to fetch game state:', error);
+      }
+    }
+    fetchGameState();
+  }, [connection]);
+
+  // Subscribe to on-chain ColumnResult events
+  useEffect(() => {
+    const listenerId = subscribeToColumnResults(connection, (event) => {
+      console.log('On-chain ColumnResult:', event);
+      setColumnVrfSeeds((prev) => new Map(prev).set(event.columnIndex, event.vrfSeed));
+      processColumnResult(event.columnIndex, event.winningBox);
+    });
+
+    eventListenerIdRef.current = listenerId;
+
+    return () => {
+      if (eventListenerIdRef.current !== null) {
+        unsubscribeFromEvents(connection, eventListenerIdRef.current);
+      }
+    };
+  }, [connection]);
 
   // WebSocket connection for real-time multiplayer
   useEffect(() => {
@@ -67,12 +154,52 @@ export const SpermGame: FC = () => {
       transports: ['websocket'],
     });
 
-    socketRef.current.on('connect', () => {
+    socketRef.current.on('connect', async () => {
       console.log('Connected to game server');
+
+      // Perform NTP-style clock synchronization (5 samples)
+      const syncResults: number[] = [];
+      for (let i = 0; i < 5; i++) {
+        const t0 = Date.now();
+
+        await new Promise<void>((resolve) => {
+          socketRef.current?.emit('clock-sync-request', t0);
+          socketRef.current?.once('clock-sync-response', (data: {
+            clientTimestamp: number;
+            serverTime: number;
+            serverReceiveTime: number;
+          }) => {
+            const t3 = Date.now();
+            const rtt = t3 - t0; // Round-trip time
+            const serverTime = data.serverTime + rtt / 2; // Estimate server time at midpoint
+            const offset = serverTime - t3; // Offset to add to client time to get server time
+            syncResults.push(offset);
+            resolve();
+          });
+        });
+
+        await new Promise(r => setTimeout(r, 100)); // 100ms between samples
+      }
+
+      // Use median offset to filter outliers
+      syncResults.sort((a, b) => a - b);
+      clockOffsetRef.current = syncResults[Math.floor(syncResults.length / 2)];
+      lastSyncTimeRef.current = Date.now();
+
+      console.log(`Clock synced: offset=${clockOffsetRef.current}ms`);
+
+      // Now join the game with synchronized time
       if (publicKey) {
         socketRef.current?.emit('join', {
           address: publicKey.toString(),
           balance,
+        });
+      } else {
+        // Join as guest to receive game state
+        console.log('Joining as guest (wallet not connected)');
+        socketRef.current?.emit('join', {
+          address: 'guest-' + Date.now(),
+          balance: 0,
         });
       }
     });
@@ -81,43 +208,105 @@ export const SpermGame: FC = () => {
       setActivePlayers(players);
     });
 
-    socketRef.current.on('round-settled', (data: any) => {
+    socketRef.current.on('round-info', (data: {
+      roundId: number;
+      columnIndex: number;
+      serverTime: number;
+      gameStartTime: number;
+      vrfSeeds: Record<number, string>;
+      boxData?: Record<number, BoxData[]>;
+    }) => {
+      setRoundId(data.roundId);
+      gameStartTimeRef.current = data.gameStartTime;
+
+      // Load VRF seed buffer
+      const seedMap = new Map<number, Uint8Array>();
+      for (const [colIndex, seedHex] of Object.entries(data.vrfSeeds)) {
+        seedMap.set(parseInt(colIndex), hexToBytes(seedHex));
+      }
+      setColumnVrfSeeds(seedMap);
+
+      // Load box data from server
+      if (data.boxData) {
+        const newColumns: ColumnData[] = [];
+        for (const [colIndex, boxes] of Object.entries(data.boxData)) {
+          newColumns.push({ index: parseInt(colIndex), boxes });
+        }
+        newColumns.sort((a, b) => a.index - b.index);
+        if (newColumns.length > 0) {
+          setGridColumns(newColumns);
+        }
+      }
+    });
+
+    socketRef.current.on('round-settled', (data: {
+      player: string;
+      roundId: number;
+      columnIndex: number;
+      winningBox: number;
+      won: boolean;
+      payoutAmount: number;
+      txSignature?: string;
+    }) => {
       if (data.player === publicKey?.toString()) {
         handleRoundSettlement(data);
       }
     });
 
-    socketRef.current.on('column-result', (data: { columnIndex: number; winningBox: number }) => {
+    socketRef.current.on('column-result', (data: ColumnResult) => {
+      // Store VRF seed for deterministic snake
+      if (data.vrfSeed) {
+        const seedBytes = hexToBytes(data.vrfSeed);
+        setColumnVrfSeeds((prev) => new Map(prev).set(data.columnIndex, seedBytes));
+      }
+
+      // If server provides box data, add column with server boxes
+      if (data.boxes && data.boxes.length > 0) {
+        setGridColumns((prev) => {
+          // Check if column already exists
+          if (prev.some(col => col.index === data.columnIndex)) {
+            return prev;
+          }
+          // Add new column with server-provided boxes
+          return [...prev, { index: data.columnIndex, boxes: data.boxes }];
+        });
+      }
+
       processColumnResult(data.columnIndex, data.winningBox);
+    });
+
+    // Heartbeat handler for drift correction
+    socketRef.current.on('game-heartbeat', (data: {
+      serverTime: number;
+      gameTime: number;
+      currentColumn: number;
+      roundId: number;
+    }) => {
+      const now = Date.now();
+      const estimatedServerTime = now + clockOffsetRef.current;
+      const drift = data.serverTime - estimatedServerTime;
+
+      // If drift exceeds threshold, apply smooth correction
+      if (Math.abs(drift) > 50) { // 50ms threshold
+        console.log(`Clock drift detected: ${drift}ms, correcting...`);
+        clockOffsetRef.current += drift * 0.5; // Smooth correction (50% adjustment)
+      }
+
+      // Verify column sync
+      if (Math.abs(data.currentColumn - currentColumnRef.current) > 1) {
+        console.warn(`Column desync: server=${data.currentColumn}, client=${currentColumnRef.current}`);
+        currentColumnRef.current = data.currentColumn; // Snap to server
+      }
+
+      lastSyncTimeRef.current = now;
     });
 
     return () => {
       socketRef.current?.disconnect();
     };
-  }, [publicKey]);
+  }, [publicKey, balance]);
 
-  const generateColumn = useCallback((): ColumnData => {
-    const boxes: BoxData[] = [];
-    const index = columnCounterRef.current++;
-    for (let i = 0; i < 5; i++) {
-      const multiplier = parseFloat((1.1 + Math.random() * 0.9).toFixed(2));
-      boxes.push({
-        id: `col${index}-row${i}`,
-        multiplier,
-        row: i,
-        colIndex: index,
-      });
-    }
-    return { index, boxes };
-  }, []);
-
-  useEffect(() => {
-    const initialColumns: ColumnData[] = [];
-    for (let i = 0; i < 25; i++) {
-      initialColumns.push(generateColumn());
-    }
-    setGridColumns(initialColumns);
-  }, [generateColumn]);
+  // Columns are loaded from server via 'round-info' and 'column-result' events
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -130,37 +319,82 @@ export const SpermGame: FC = () => {
     canvas.width = rect.width;
     canvas.height = rect.height;
 
-    let lastTime = Date.now();
-    const scrollSpeed = 35;
     const maxTrailPoints = 150;
     const snakeX = canvas.width * (SNAKE_X_PERCENT / 100);
 
+    let lastColumnForCleanup = -1;
+
     const animate = () => {
       const now = Date.now();
-      const delta = (now - lastTime) / 1000;
-      lastTime = now;
 
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      scrollPositionRef.current -= scrollSpeed * delta;
+      // Calculate server time using clock offset
+      const serverTime = now + clockOffsetRef.current;
+      const gameTime = serverTime - gameStartTimeRef.current;
+
+      // Constants for deterministic position
+      const STEPS_PER_SECOND = 60;
+      const COLUMN_DURATION_STEPS = Math.floor(STEPS_PER_SECOND * 2.3); // 138 steps per column
+      const MOVEMENT_SCALE = 3.0;
+
+      const globalStep = Math.floor((gameTime / 1000) * STEPS_PER_SECOND);
+      globalStepCounterRef.current = globalStep;
+
+      // Derive current column and step-within-column purely from globalStep
+      const currentColumn = Math.floor(globalStep / COLUMN_DURATION_STEPS);
+      const stepInColumn = globalStep % COLUMN_DURATION_STEPS;
+
+      // Update scroll position to match (visual sync)
+      currentColumnRef.current = currentColumn;
+      scrollPositionRef.current = -(stepInColumn / COLUMN_DURATION_STEPS) * 80;
 
       if (scrollContainerRef.current) {
         scrollContainerRef.current.style.transform = `translateX(${scrollPositionRef.current}px)`;
       }
 
-      if (scrollPositionRef.current < -80) {
-        scrollPositionRef.current += 80;
+      // Trim old columns when we advance
+      if (currentColumn !== lastColumnForCleanup) {
+        lastColumnForCleanup = currentColumn;
         setGridColumns((prev) => {
-          const newColumns = [...prev];
-          newColumns.shift();
-          newColumns.push(generateColumn());
-          return newColumns;
+          if (prev.length > 25) {
+            return prev.filter(col => col.index >= currentColumn - 5);
+          }
+          return prev;
         });
       }
 
-      const targetChange = (Math.random() - 0.5) * 100;
-      const change = targetChange * delta * 2.5;
-      currentYRef.current = Math.max(5, Math.min(95, currentYRef.current + change));
+      // Compute startY for current column (cached to avoid replaying entire history)
+      const vrfSeed = columnVrfSeeds.get(currentColumn);
+
+      if (vrfSeed) {
+        let startY = columnStartYCache.current.get(currentColumn);
+        if (startY === undefined) {
+          // Compute by chaining from previous column's cached endY
+          const prevStartY = columnStartYCache.current.get(currentColumn - 1);
+          const prevSeed = columnVrfSeeds.get(currentColumn - 1);
+          if (prevStartY !== undefined && prevSeed) {
+            startY = computeColumnEndY(prevSeed, prevStartY, COLUMN_DURATION_STEPS, MOVEMENT_SCALE);
+          } else {
+            startY = 50;
+          }
+          columnStartYCache.current.set(currentColumn, startY);
+        }
+
+        // Pure deterministic Y at this exact step
+        currentYRef.current = computeYAtStep(vrfSeed, stepInColumn, startY, MOVEMENT_SCALE);
+      }
+      // If no seed, hold last known Y position
+
+      // Sync log (every 1 second) - must match across all clients
+      if (globalStep % 60 === 0 && globalStep !== lastLoggedStepRef.current) {
+        const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
+        const row = Math.floor(currentYRef.current / 20);
+        const colData = gridColumns.find(col => col.index === currentColumn);
+        const mults = colData?.boxes.map(b => b.multiplier).join(',') || '-';
+        console.log(`[${ts}] Col=${currentColumn} Step=${stepInColumn} Row=${row} Y=${currentYRef.current.toFixed(1)} M=[${mults}]`);
+        lastLoggedStepRef.current = globalStep;
+      }
 
       const newPoint = {
         x: snakeX,
@@ -226,7 +460,7 @@ export const SpermGame: FC = () => {
         cancelAnimationFrame(animationRef.current);
       }
     };
-  }, [gridColumns, generateColumn]);
+  }, [gridColumns, columnVrfSeeds]);
 
   const checkCollisions = (snakeX: number, snakeY: number) => {
     const gridBoxElements = document.querySelectorAll('.grid-box');
@@ -332,10 +566,24 @@ export const SpermGame: FC = () => {
     });
   };
 
-  const handleRoundSettlement = (data: any) => {
+  const handleRoundSettlement = async (data: {
+    won: boolean;
+    payoutAmount: number;
+    txSignature?: string;
+  }) => {
     if (data.won) {
       setBalance((prev) => prev + data.payoutAmount);
       showFlash('win', `Won $${data.payoutAmount.toLocaleString()}!`);
+    }
+
+    // Refresh balance from chain if we have a tx signature
+    if (data.txSignature && publicKey && mintAddress) {
+      try {
+        const newBalance = await getPlayerBalance(connection, publicKey, mintAddress);
+        setBalance(Math.floor(newBalance * 1e9));
+      } catch (error) {
+        console.error('Failed to refresh balance:', error);
+      }
     }
   };
 
@@ -348,35 +596,82 @@ export const SpermGame: FC = () => {
     setTimeout(() => setFlashMessage(null), 800);
   };
 
-  const toggleBox = (boxId: string, element: HTMLElement) => {
-    if (element.classList.contains('passed')) {
+  const toggleBox = async (boxId: string, element: HTMLElement) => {
+    if (element.classList.contains('passed') || isPlacingBet) {
       return;
     }
 
-    setSelectedBoxes((prev) => {
-      const newSet = new Set(prev);
-      if (newSet.has(boxId)) {
-        newSet.delete(boxId);
-        setBalance((b) => b + currentBid);
-        processedBoxesRef.current.delete(boxId);
-      } else {
-        if (balance >= currentBid) {
-          newSet.add(boxId);
-          setBalance((b) => b - currentBid);
-          
-          // Emit bet to server for on-chain processing
-          socketRef.current?.emit('place-bet', {
-            address: publicKey?.toString(),
-            boxId,
-            amount: currentBid,
-            roundId,
-          });
-        } else {
-          showFlash('lose', 'Insufficient Balance!');
+    const isSelecting = !selectedBoxes.has(boxId);
+
+    if (isSelecting) {
+      if (balance < currentBid) {
+        showFlash('lose', 'Insufficient Balance!');
+        return;
+      }
+
+      // Parse box info
+      const match = boxId.match(/col(\d+)-row(\d+)/);
+      if (!match) return;
+
+      const colIndex = parseInt(match[1]);
+      const rowIndex = parseInt(match[2]);
+
+      // Find box data for multiplier
+      let boxMultiplier = 1.5;
+      for (const column of gridColumns) {
+        const found = column.boxes.find((b) => b.id === boxId);
+        if (found) {
+          boxMultiplier = found.multiplier;
+          break;
         }
       }
-      return newSet;
-    });
+
+      // Optimistically update UI
+      setSelectedBoxes((prev) => new Set(prev).add(boxId));
+      setBalance((prev) => prev - currentBid);
+
+      // Try on-chain bet placement if wallet connected and mint available
+      let txSignature: string | undefined;
+      if (connected && publicKey && mintAddress && signTransaction) {
+        setIsPlacingBet(true);
+        try {
+          txSignature = await placeBets(
+            connection,
+            wallet,
+            roundId,
+            colIndex,
+            [{ boxIndex: rowIndex, betAmount: currentBid, multiplier: boxMultiplier }],
+            currentBid,
+            mintAddress
+          );
+          console.log('Bet placed on-chain:', txSignature);
+        } catch (error) {
+          console.error('On-chain bet failed, continuing with server-side:', error);
+          // Don't revert - server will handle
+        } finally {
+          setIsPlacingBet(false);
+        }
+      }
+
+      // Emit bet to server for tracking/settlement coordination
+      socketRef.current?.emit('place-bet', {
+        address: publicKey?.toString(),
+        boxId,
+        amount: currentBid,
+        multiplier: boxMultiplier,
+        roundId,
+        txSignature,
+      });
+    } else {
+      // Deselecting - refund locally
+      setSelectedBoxes((prev) => {
+        const newSet = new Set(prev);
+        newSet.delete(boxId);
+        return newSet;
+      });
+      setBalance((prev) => prev + currentBid);
+      processedBoxesRef.current.delete(boxId);
+    }
   };
 
   const adjustBid = (direction: 'up' | 'down') => {
@@ -396,7 +691,7 @@ export const SpermGame: FC = () => {
       <div className="header bg-black/40 backdrop-blur-lg border-b border-purple-500/30 p-4">
         <div className="flex justify-between items-center mb-2 text-xs text-gray-400">
           <span>{new Date().toLocaleTimeString()}</span>
-          <span className="text-red-500">🔴 LIVE</span>
+          <span className="text-red-500">LIVE</span>
           <WalletMultiButton className="!bg-purple-600 !text-white !text-xs !py-1 !px-3" />
         </div>
         <div className="text-center">
@@ -437,7 +732,7 @@ export const SpermGame: FC = () => {
                   data-box-id={box.id}
                   className={`grid-box flex-1 border-2 border-purple-500/25 rounded-lg bg-black/30 backdrop-blur-sm flex flex-col items-center justify-center cursor-pointer transition-all duration-300 hover:border-purple-500/50 hover:bg-purple-500/15 ${
                     selectedBoxes.has(box.id) ? 'selected bg-yellow-500/30 border-yellow-400 scale-105 shadow-lg shadow-yellow-500/40' : ''
-                  }`}
+                  } ${isPlacingBet ? 'pointer-events-none opacity-70' : ''}`}
                   onClick={(e) => toggleBox(box.id, e.currentTarget)}
                 >
                   <div className={`text-sm font-black ${selectedBoxes.has(box.id) ? 'text-yellow-400' : 'text-white'}`}>
@@ -445,7 +740,7 @@ export const SpermGame: FC = () => {
                   </div>
                   {selectedBoxes.has(box.id) && (
                     <div className="absolute top-1 right-1 text-[10px] font-bold text-yellow-400 bg-black/70 rounded-full w-4 h-4 flex items-center justify-center">
-                      ✓
+                      OK
                     </div>
                   )}
                 </div>
@@ -453,6 +748,13 @@ export const SpermGame: FC = () => {
             </div>
           ))}
         </div>
+
+        {/* Loading overlay when placing bet */}
+        {isPlacingBet && (
+          <div className="absolute inset-0 bg-black/50 flex items-center justify-center z-20">
+            <div className="text-white text-sm animate-pulse">Placing bet on-chain...</div>
+          </div>
+        )}
       </div>
 
       {/* Control Panel */}
@@ -467,7 +769,7 @@ export const SpermGame: FC = () => {
               onClick={() => adjustBid('down')}
               className="w-10 h-10 bg-purple-500/30 border border-purple-500/50 rounded-lg text-white font-bold text-lg hover:bg-purple-500/50 transition-all active:scale-95"
             >
-              −
+              -
             </button>
             <button
               onClick={() => adjustBid('up')}
