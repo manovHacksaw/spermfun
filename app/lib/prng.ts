@@ -92,28 +92,66 @@ export function createSeededRngFromHex(hexSeed: string): () => number {
 }
 
 /**
+ * computeNoise - Simple 1D smoothing noise
+ * Returns value between -1 and 1
+ */
+function computeNoise(seed: number, step: number): number {
+  const rng = mulberry32(seed + step);
+  return (rng() * 2) - 1;
+}
+
+/**
+ * Compute interpolated noise at a specific step.
+ * Uses linear interpolation between integer steps for smoothness.
+ */
+function interpolatedNoise(seed: number, step: number, scale: number): number {
+  const scaledStep = step * scale;
+  const floorStep = Math.floor(scaledStep);
+  const ceilStep = floorStep + 1;
+  const t = scaledStep - floorStep;
+
+  // Smoothstep interpolation
+  const smoothT = t * t * (3 - 2 * t);
+
+  const n0 = computeNoise(seed, floorStep);
+  const n1 = computeNoise(seed, ceilStep);
+
+  return n0 * (1 - smoothT) + n1 * smoothT;
+}
+
+/**
  * Compute deterministic Y position at a specific step within a column.
- * Pure function: same (seed, step, startY) => same result on every client.
- * Replays the PRNG chain from step 0 to stepInColumn.
+ * ABSOLUTE POSITIONING: Does not depend on previous Y.
+ * Returns Y percentage (0-100).
  */
 export function computeYAtStep(
   vrfSeed: Uint8Array,
   stepInColumn: number,
-  startY: number,
-  movementScale: number = 3.0
+  _startY: number, // Deprecated, kept for signature compatibility
+  _movementScale: number = 3.0 // Deprecated
 ): number {
-  const rng = mulberry32(vrfToSeed(vrfSeed));
-  let y = startY;
-  for (let i = 0; i <= stepInColumn; i++) {
-    const delta = (rng() - 0.5) * movementScale;
-    y = Math.max(5, Math.min(95, y + delta));
-  }
-  return y;
+  const seed = vrfToSeed(vrfSeed);
+
+  // Use a low frequency for the main path (the "winding" river look)
+  // We use stepInColumn to drive the noise.
+  // We add a large offset to the seed based on column index? 
+  // vrfSeed is unique per column, so we just use stepInColumn.
+
+  const frequency = 0.05; // How fast it wiggles
+  const amplitude = 35;   // How far from center it goes (35% up/down)
+
+  const noiseVal = interpolatedNoise(seed, stepInColumn, frequency);
+
+  // Center is 50%.
+  let y = 50 + (noiseVal * amplitude);
+
+  // Clamp
+  return Math.max(5, Math.min(95, y));
 }
 
 /**
  * Compute the ending Y of an entire column (used to chain columns together).
- * stepsPerColumn = total PRNG steps in one column.
+ * For the new absolute system, this is just computeYAtStep at the last step.
  */
 export function computeColumnEndY(
   vrfSeed: Uint8Array,

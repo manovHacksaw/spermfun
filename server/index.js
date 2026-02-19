@@ -128,7 +128,7 @@ async function requestColumnVRF(roundId, columnIndex) {
     // Magic Block oracle queue address (from SDK constant embedded in IDL)
     const oracleQueue = new PublicKey(
       process.env.MAGIC_BLOCK_ORACLE_QUEUE ||
-        'Cuj97ggrhhidhbu39TijNVqE74xvKJ69gDervRUXAxGh'
+      'Cuj97ggrhhidhbu39TijNVqE74xvKJ69gDervRUXAxGh'
     );
 
     const tx = await program.methods
@@ -157,7 +157,7 @@ function generateFallbackVRF(roundId, columnIndex) {
   const crypto = require('crypto');
 
   // Create deterministic seed from round and column
-  const seedString = `${roundId}-${columnIndex}-${Date.now()}`;
+  const seedString = `${roundId}-${columnIndex}`;
   const hash = crypto.createHash('sha256').update(seedString).digest();
 
   const winningBox = hash[0] % 5;

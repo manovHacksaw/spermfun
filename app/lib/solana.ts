@@ -42,8 +42,7 @@ export function getPlayerRoundPDA(
   roundId: number,
   columnIndex: number
 ): PublicKey {
-  const roundIdBuffer = Buffer.alloc(8);
-  roundIdBuffer.writeBigUInt64LE(BigInt(roundId));
+  const roundIdBuffer = new BN(roundId).toArrayLike(Buffer, 'le', 8);
 
   const columnIndexBuffer = Buffer.alloc(4);
   columnIndexBuffer.writeUInt32LE(columnIndex);
@@ -70,8 +69,8 @@ export function getProgram(
 ): any {
   const provider = wallet?.publicKey
     ? new AnchorProvider(connection, wallet as any, {
-        commitment: 'confirmed',
-      })
+      commitment: 'confirmed',
+    })
     : new AnchorProvider(connection, {} as any, { commitment: 'confirmed' });
 
   return new Program(IDL, provider);
@@ -100,12 +99,12 @@ export async function placeBets(
   const provider = new AnchorProvider(connection, wallet as any, {
     commitment: 'confirmed',
   });
-  const program = new Program<SpermGame>(IDL as SpermGame, PROGRAM_ID, provider);
+  const program = new Program(IDL, provider);
 
   const gameState = getGameStatePDA();
 
   // Fetch game state to get house vault address
-  const gameStateAccount = await program.account.gameState.fetch(gameState);
+  const gameStateAccount = await (program.account as any).gameState.fetch(gameState);
 
   const playerTokenAccount = await getAssociatedTokenAddress(
     mintAddress,
